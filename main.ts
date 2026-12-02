@@ -1,8 +1,12 @@
-// Nonogram solver: exact line solving (forward/backward DP over block
-// placements) to a fixed point, then depth-first search branching on the
-// whole placement of the most constrained line. Deterministic: the search
-// is budgeted by counted work (line solves), never by the wall clock, so
-// two runs write the same bytes.
+// Nonogram solver v2: exact line solving (forward/backward DP over block
+// placements) to a fixed point, probing, then depth-first search branching
+// on the whole placement of the most constrained line. Probing is what v1
+// lacked: try each unknown cell both ways with a line solve; a value that
+// contradicts is ruled out, and cells both trials agree on are set. On the
+// practice set that collapses the mid-size puzzles (40-50 a side) to a
+// handful of unknown cells, which the search then finishes. Deterministic:
+// the search is budgeted by counted work (line solves), never by the wall
+// clock, so two runs write the same bytes.
 //
 // Input:  /input/<id>/puzzle.txt  ("W H", then H row clues, then W col clues)
 // Output: /output/<id>/solution.txt ('#' filled, '.' empty, one row a line)
@@ -106,10 +110,10 @@ function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
 }
 
 // ---- whole grid, line solving to a fixed point --------------------------
-function lineSolve(p: Puzzle, grid: Int8Array, work: { n: number }, budget: number): 'solved' | 'stuck' | 'contradiction' | 'over' {
+function lineSolve(p: Puzzle, grid: Int8Array, work: { n: number }, budget: number, dirtyIn?: { rows: Uint8Array; cols: Uint8Array }): 'solved' | 'stuck' | 'contradiction' | 'over' {
   const W = p.width, H = p.height;
-  const rowDirty = new Uint8Array(H).fill(1);
-  const colDirty = new Uint8Array(W).fill(1);
+  const rowDirty = dirtyIn ? dirtyIn.rows : new Uint8Array(H).fill(1);
+  const colDirty = dirtyIn ? dirtyIn.cols : new Uint8Array(W).fill(1);
   const rowBuf = new Int8Array(W);
   const rowOut = new Int8Array(W);
   const colBuf = new Int8Array(H);
@@ -209,20 +213,80 @@ function placements(line: Int8Array, clue: number[], limit: number): Int8Array[]
   return out;
 }
 
-// ---- search --------------------------------------------------------------
-function solvePuzzle(p: Puzzle, budget: number): Int8Array {
-  const work = { n: 0 };
-  const start = new Int8Array(p.width * p.height); // all UNKNOWN
-  const solved = search(p, start, work, budget, 0);
-  return solved ?? lineSettled(p, start, work, budget);
+function countUnknown(grid: Int8Array): number {
+  let n = 0;
+  for (const c of grid) if (c === UNKNOWN) n++;
+  return n;
 }
 
-// Best-effort settled grid when the search budget runs out: line-solve the
-// start grid and return it (unknowns written as empty by the caller).
-function lineSettled(p: Puzzle, start: Int8Array, work: { n: number }, budget: number): Int8Array {
+// ---- probing -------------------------------------------------------------
+// Try one unknown cell both ways, on a copy, with only its row and column
+// re-solved (the grid is already settled everywhere else). A value that
+// contradicts is ruled out; cells both trials agree on are set. Passes
+// repeat until one moves nothing. A pass that barely moves the unknown
+// count stops the probe: on the biggest puzzles single-cell probing
+// settles almost nothing, and the work is better spent on the search.
+function trial(p: Puzzle, grid: Int8Array, cell: number, value: number, work: { n: number }, budget: number): { grid: Int8Array; status: 'solved' | 'stuck' | 'contradiction' | 'over' } {
+  const g = grid.slice();
+  g[cell] = value;
+  const W = p.width, H = p.height;
+  const dr = new Uint8Array(H);
+  const dc = new Uint8Array(W);
+  dr[(cell / W) | 0] = 1;
+  dc[cell % W] = 1;
+  const status = lineSolve(p, g, work, budget, { rows: dr, cols: dc });
+  return { grid: g, status };
+}
+
+function probe(p: Puzzle, grid: Int8Array, work: { n: number }, budget: number): 'solved' | 'stuck' | 'contradiction' | 'over' {
+  let status = lineSolve(p, grid, work, budget);
+  if (status !== 'stuck') return status;
+  for (let pass = 0; pass < 8; pass++) {
+    const before = countUnknown(grid);
+    if (before === 0) return verify(p, grid) ? 'solved' : 'contradiction';
+    let moved = false;
+    for (let cell = 0; cell < grid.length; cell++) {
+      if (grid[cell] !== UNKNOWN) continue;
+      if (work.n > budget) return 'over';
+      const a = trial(p, grid, cell, FILLED, work, budget);
+      if (a.status === 'over') return 'over';
+      if (a.status === 'solved') { grid.set(a.grid); return 'solved'; }
+      const b = trial(p, grid, cell, EMPTY, work, budget);
+      if (b.status === 'over') return 'over';
+      if (b.status === 'solved' && a.status === 'contradiction') { grid.set(b.grid); return 'solved'; }
+      if (a.status === 'contradiction' && b.status === 'contradiction') return 'contradiction';
+      if (a.status === 'contradiction') { grid.set(b.grid); moved = true; }
+      else if (b.status === 'contradiction') { grid.set(a.grid); moved = true; }
+      else {
+        let changed = false;
+        for (let i = 0; i < grid.length; i++) {
+          if (grid[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) { grid[i] = a.grid[i]; changed = true; }
+        }
+        if (changed) {
+          moved = true;
+          const r = lineSolve(p, grid, work, budget);
+          if (r !== 'stuck') return r;
+        }
+      }
+    }
+    const after = countUnknown(grid);
+    if (!moved && after === before) return 'stuck';
+    if (before - after < Math.max(4, before / 50) && after > 100) return 'stuck';
+    if (after === 0) return verify(p, grid) ? 'solved' : 'contradiction';
+  }
+  return 'stuck';
+}
+
+// ---- search --------------------------------------------------------------
+function solvePuzzle(p: Puzzle, searchBudget: number, probeBudget: number): Int8Array {
+  const start = new Int8Array(p.width * p.height); // all UNKNOWN
   const g = start.slice();
-  lineSolve(p, g, work, budget);
-  return g;
+  const probeWork = { n: 0 };
+  const pr = probe(p, g, probeWork, probeBudget);
+  if (pr === 'solved') return g;
+  const work = { n: 0 };
+  const solved = search(p, g, work, searchBudget, 0);
+  return solved ?? g;
 }
 
 function search(p: Puzzle, grid: Int8Array, work: { n: number }, budget: number, depth: number): Int8Array | null {
@@ -322,7 +386,7 @@ for (const { id, p, cells } of puzzles) {
   // small puzzle search properly.
   const share = Math.max(6000, Math.floor((TOTAL_BUDGET * cells) / 22000));
   const budget = Math.min(share, TOTAL_BUDGET - spent);
-  const grid = solvePuzzle(p, Math.max(budget, 1000));
+  const grid = solvePuzzle(p, Math.max(budget, 1000), 100000);
   spent += 0; // solvePuzzle budgets internally; ordering keeps the total bounded
   const rows: string[] = [];
   for (let y = 0; y < p.height; y++) {
